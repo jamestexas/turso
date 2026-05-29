@@ -1279,15 +1279,28 @@ pub fn insn_to_row(
                 0,
                 format!("accum=r[{}]", *register),
             ),
-            Insn::AggValue { acc_reg, dest_reg, func } => (
-                "AggValue",
-                0,
-                *acc_reg as i64,
-                *dest_reg as i64,
-                Value::build_text(func.as_str()),
-                0,
-                format!("accum=r[{}] dest=r[{}]", *acc_reg, *dest_reg),
-            ),
+            Insn::AggValue {
+                acc_reg,
+                dest_reg,
+                arg_reg,
+                func,
+            } => {
+                let comment = match arg_reg {
+                    Some(arg_reg) => {
+                        format!("accum=r[{acc_reg}] arg=r[{arg_reg}] dest=r[{dest_reg}]")
+                    }
+                    None => format!("accum=r[{acc_reg}] dest=r[{dest_reg}]"),
+                };
+                (
+                    "AggValue",
+                    arg_reg.map_or(0, |arg_reg| arg_reg as i64),
+                    *acc_reg as i64,
+                    *dest_reg as i64,
+                    Value::build_text(func.as_str()),
+                    0,
+                    comment,
+                )
+            }
             Insn::SorterOpen {
                 cursor_id,
                 columns,

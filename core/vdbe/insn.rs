@@ -1081,10 +1081,12 @@ pub enum Insn {
 
     /// Similar to AggFinal, but instead of writing the result back into the
     /// accumulator register, it stores the result in a separate destination
-    /// register.
+    /// register. `arg_reg` supplies a row-specific argument when reading the
+    /// result of a window function.
     AggValue {
         acc_reg: usize,
         dest_reg: usize,
+        arg_reg: Option<usize>,
         func: AccumulatorFunc,
     },
 

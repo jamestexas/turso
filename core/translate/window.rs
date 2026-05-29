@@ -1040,22 +1040,18 @@ fn emit_aggregation_step(
     plan: &SelectPlan,
     registers: &WindowRegisters,
 ) -> crate::Result<()> {
-    // Only iterate over functions whose accumulator is advanced once per
-    // input row read from the subquery. Aggregate window functions always
-    // qualify; window functions qualify when they produce one value per
-    // peer group (rank-family). row_number and the positional functions
-    // are handled entirely inside the per-row loop in
-    // `emit_peer_group_flush`.
-    let accumulates_per_input_row = |func: &WindowFunction| match &func.func {
+    // Handle the functions that need to see rows as they arrive. Every
+    // aggregate does.
+    let runs_while_reading = |func: &WindowFunction| match &func.func {
         AccumulatorFunc::Agg(_) => true,
-        AccumulatorFunc::Window(w) => w.one_value_per_peer_group(),
+        AccumulatorFunc::Window(w) => !w.runs_only_while_producing_results(),
     };
 
     for (i, func) in window
         .functions
         .iter()
         .enumerate()
-        .filter(|(_, f)| accumulates_per_input_row(f))
+        .filter(|(_, f)| runs_while_reading(f))
     {
         let reg_acc_start = registers.acc_start + i;
         match &func.func {
@@ -1116,26 +1112,22 @@ fn emit_aggregation_step(
                 }
             }
             AccumulatorFunc::Window(win_func) => {
-                // Emit `AggStep` here, inside the input-scan loop, so the
-                // function's internal state advances once for every row read
-                // from the subquery. `AggValue` is NOT emitted here — the
-                // accumulator is read later, once per peer-group flush, in
-                // `emit_peer_group_flush`. Rank-family functions take no
-                // arguments; first_value/last_value take one, evaluated into
-                // a register so the runtime step can capture it.
-                let arg_reg = match func.current_expr() {
-                    Expr::FunctionCall { args, .. } if !args.is_empty() => {
-                        let reg = program.alloc_register();
-                        translate_expr(
-                            program,
-                            Some(&plan.table_references),
-                            &args[0],
-                            reg,
-                            resolver,
-                        )?;
-                        reg
-                    }
-                    _ => 0,
+                // Functions handled here either have no arguments or read only
+                // their first argument. Arguments needed for a result row are
+                // read while that row is being produced.
+                let first_arg = match func.current_expr() {
+                    Expr::FunctionCall { args, .. } => args.first(),
+                    Expr::FunctionCallStar { .. } => None,
+                    _ => unreachable!("window function must be a function call"),
+                };
+                let arg_reg = if let Some(arg) = first_arg {
+                    let reg = program.alloc_register();
+                    translate_expr(program, Some(&plan.table_references), arg, reg, resolver)?;
+                    reg
+                } else {
+                    // TODO: Make `AggStep::col` optional. It currently requires a
+                    // register number, so reserved register 0 means no argument.
+                    0
                 };
                 program.emit_insn(Insn::AggStep {
                     acc_reg: reg_acc_start,
@@ -1227,13 +1219,8 @@ fn emit_peer_group_flush(
         ..
     } = t_ctx.meta_window.as_ref().expect("missing window metadata");
 
-    // For aggregate window functions and the rank-family, the accumulator
-    // has already been advanced once per source row during the input scan.
-    // Emit one `AggValue` per such function here, before entering the loop
-    // over buffered rows: this reads the accumulator into the result
-    // register exactly once per peer-group flush. The per-row loop below
-    // will copy that register's contents into the output for every buffered
-    // row in the group (RANGE UNBOUNDED PRECEDING TO CURRENT ROW semantics).
+    // Read an answer once here when rows with equal sort values must share it.
+    // nth_value is handled below because tied rows can supply different N.
     for (i, func) in window.functions.iter().enumerate() {
         let value_pre_loop = match &func.func {
             AccumulatorFunc::Agg(_) => true,
@@ -1243,6 +1230,7 @@ fn emit_peer_group_flush(
             program.emit_insn(Insn::AggValue {
                 acc_reg: registers.acc_start + i,
                 dest_reg: registers.acc_result_start + i,
+                arg_reg: None,
                 func: func.func.clone(),
             });
         }
@@ -1259,15 +1247,8 @@ fn emit_peer_group_flush(
         let reg_result = registers.result_columns_start + i;
         program.emit_column_or_rowid(cursors.csr_current, *col_idx, reg_result);
     }
-    // For row_number, ntile, lag, lead and first/last/nth_value no
-    // `AggStep` ran during the input scan. Emit `AggStep` + `AggValue` here,
-    // inside the per-row loop over buffered rows: `AggStep` advances the
-    // function's state for the current row, then `AggValue` reads the
-    // resulting value into the result register that gets written to this
-    // row's output. This is the site that gives every buffered row in a
-    // peer group a distinct value. Functions where
-    // `one_value_per_peer_group()` is true were handled above the loop and
-    // are skipped here.
+    // Handle functions whose answer can change between rows with equal sort
+    // values.
     for (i, func) in window.functions.iter().enumerate() {
         if let AccumulatorFunc::Window(win_func) = &func.func {
             if win_func.one_value_per_peer_group() {
@@ -1275,16 +1256,33 @@ fn emit_peer_group_flush(
             }
             let acc_reg = registers.acc_start + i;
             let dest_reg = registers.acc_result_start + i;
-            program.emit_insn(Insn::AggStep {
-                acc_reg,
-                col: 0,
-                delimiter: 0,
-                func: AccumulatorFunc::Window(win_func.clone()),
-                comparator: None,
-            });
+            let value_arg_reg = if matches!(win_func, crate::function::WindowFunc::NthValue) {
+                let Expr::FunctionCall { args, .. } = func.current_expr() else {
+                    unreachable!("nth_value must be a function call");
+                };
+                let Expr::Column { column, .. } = args[1].as_ref() else {
+                    unreachable!("rewritten nth_value N argument must be a subquery column");
+                };
+                let n_reg = program.alloc_register();
+                program.emit_column_or_rowid(cursors.csr_current, *column, n_reg);
+                Some(n_reg)
+            } else {
+                debug_assert!(win_func.runs_only_while_producing_results());
+                // TODO: Make `AggStep::col` optional. It currently requires a
+                // register number, so reserved register 0 means no argument.
+                program.emit_insn(Insn::AggStep {
+                    acc_reg,
+                    col: 0,
+                    delimiter: 0,
+                    func: AccumulatorFunc::Window(win_func.clone()),
+                    comparator: None,
+                });
+                None
+            };
             program.emit_insn(Insn::AggValue {
                 acc_reg,
                 dest_reg,
+                arg_reg: value_arg_reg,
                 func: AccumulatorFunc::Window(win_func.clone()),
             });
         }

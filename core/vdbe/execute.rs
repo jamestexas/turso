@@ -6753,6 +6753,16 @@ fn ordered_set_percentile_disc(values: &[Value], fraction: f64, collation: Colla
     sorted[index.min(n - 1)].clone()
 }
 
+fn nth_value_validate_n(value: &Value) -> Result<i64> {
+    const ERR: &str = "second argument to nth_value must be a positive integer";
+    let Some(n) = value_to_integer_if_exact(value).filter(|n| *n > 0) else {
+        return Err(LimboError::InvalidArgument(ERR.into()));
+    };
+    Ok(n)
+}
+
+/// Updates a window function's saved information for one row. Functions with
+/// no arguments ignore `arg_reg`.
 fn op_window_step(
     state: &mut ProgramState,
     acc_reg: usize,
@@ -6906,6 +6916,18 @@ fn op_window_step(
             };
             payload[0] = arg_value;
         }
+        WindowFunc::NthValue => {
+            if let Register::Value(Value::Null) = state.registers[acc_reg] {
+                state.registers[acc_reg] =
+                    Register::Aggregate(AggContext::Builtin(crate::alloc::try_vec![]?));
+            }
+            let arg_value = state.registers[arg_reg].get_value().clone();
+            let Register::Aggregate(AggContext::Builtin(payload)) = &mut state.registers[acc_reg]
+            else {
+                unreachable!("nth_value accumulator must be a Builtin payload");
+            };
+            payload.try_push(arg_value)?;
+        }
         other => {
             return Err(LimboError::InternalError(format!(
                 "window function {other} reached runtime dispatch but has no handler"
@@ -6921,8 +6943,10 @@ fn op_window_value(
     state: &mut ProgramState,
     acc_reg: usize,
     dest_reg: usize,
+    arg_reg: Option<usize>,
     func: &WindowFunc,
 ) -> Result<InsnFunctionStepResult> {
+    debug_assert_eq!(arg_reg.is_some(), matches!(func, WindowFunc::NthValue));
     let value = match func {
         WindowFunc::RowNumber => match &state.registers[acc_reg] {
             Register::Aggregate(AggContext::Builtin(payload)) => payload[0].clone(),
@@ -6971,17 +6995,31 @@ fn op_window_value(
             Value::from_i64(*value_slot)
         }
         WindowFunc::FirstValue => {
-            // first_value captures payload[0] once per partition; every
-            // peer-group flush in the partition reads the same slot, so
-            // we have to clone instead of taking ownership.
+            // Return a copy so reading the answer does not change saved state.
             let Register::Aggregate(AggContext::Builtin(payload)) = &mut state.registers[acc_reg]
             else {
                 return Err(LimboError::InternalError(format!(
-                    "first_value accumulator in unexpected register state: {:?}",
+                    "{func} accumulator in unexpected register state: {:?}",
                     state.registers[acc_reg]
                 )));
             };
             payload[0].clone()
+        }
+        WindowFunc::NthValue => {
+            let n_reg = arg_reg.expect("nth_value requires N when reading its result");
+            let n = nth_value_validate_n(state.registers[n_reg].get_value())?;
+            let Register::Aggregate(AggContext::Builtin(payload)) = &state.registers[acc_reg]
+            else {
+                return Err(LimboError::InternalError(format!(
+                    "nth_value accumulator in unexpected register state: {:?}",
+                    state.registers[acc_reg]
+                )));
+            };
+            usize::try_from(n - 1)
+                .ok()
+                .and_then(|index| payload.get(index))
+                .cloned()
+                .unwrap_or(Value::Null)
         }
         WindowFunc::LastValue => {
             // last_value's slot is overwritten by the next AggStep anyway,
@@ -7180,19 +7218,21 @@ pub fn op_agg_final(
     insn: &Insn,
     _pager: &Arc<Pager>,
 ) -> Result<InsnFunctionStepResult> {
-    let (acc_reg, dest_reg, func) = match insn {
-        Insn::AggFinal { register, func } => (*register, *register, func),
+    let (acc_reg, dest_reg, arg_reg, func) = match insn {
+        Insn::AggFinal { register, func } => (*register, *register, None, func),
         Insn::AggValue {
             acc_reg,
             dest_reg,
+            arg_reg,
             func,
-        } => (*acc_reg, *dest_reg, func),
+        } => (*acc_reg, *dest_reg, *arg_reg, func),
         _ => unreachable!("unexpected Insn {:?}", insn),
     };
 
     if let AccumulatorFunc::Window(win_func) = func {
-        return op_window_value(state, acc_reg, dest_reg, win_func);
+        return op_window_value(state, acc_reg, dest_reg, arg_reg, win_func);
     }
+    debug_assert!(arg_reg.is_none());
     let func = func.expect_agg();
 
     match &state.registers[acc_reg] {
@@ -11347,9 +11387,10 @@ fn new_rowid_inner(
     }
 }
 
-fn coerce_register_to_integer(state: &mut ProgramState, reg: usize) -> Result<bool> {
-    let converted = match state.registers[reg].get_value() {
-        Value::Numeric(Numeric::Integer(_)) => return Ok(true),
+/// Returns an integer when the value can become one without changing its value.
+fn value_to_integer_if_exact(value: &Value) -> Option<i64> {
+    match value {
+        Value::Numeric(Numeric::Integer(i)) => Some(*i),
         Value::Numeric(Numeric::Float(f)) => cast_real_to_integer(f64::from(*f)).ok(),
         Value::Text(text) => match checked_cast_text_to_numeric(text.as_str(), true) {
             Ok(Value::Numeric(Numeric::Integer(i))) => Some(i),
@@ -11357,14 +11398,16 @@ fn coerce_register_to_integer(state: &mut ProgramState, reg: usize) -> Result<bo
             _ => None,
         },
         _ => None,
+    }
+}
+
+fn coerce_register_to_integer(state: &mut ProgramState, reg: usize) -> bool {
+    let Some(i) = value_to_integer_if_exact(state.registers[reg].get_value()) else {
+        return false;
     };
 
-    if let Some(i) = converted {
-        state.registers[reg].set_int(i);
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    state.registers[reg].set_int(i);
+    true
 }
 
 pub fn op_must_be_int(
@@ -11374,7 +11417,7 @@ pub fn op_must_be_int(
     _pager: &Arc<Pager>,
 ) -> Result<InsnFunctionStepResult> {
     load_insn!(MustBeInt { reg, target_pc }, insn);
-    if !coerce_register_to_integer(state, *reg)? {
+    if !coerce_register_to_integer(state, *reg) {
         if let Some(target_pc) = target_pc {
             state.pc = target_pc.as_offset_int();
             return Ok(InsnFunctionStepResult::Step);
