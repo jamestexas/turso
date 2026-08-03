@@ -1356,21 +1356,142 @@ pub unsafe extern "C" fn sqlite3_serialize(
     stub!();
 }
 
+/// Owns (if `free_on_close`) or borrows (otherwise) the raw image handed to
+/// `sqlite3_deserialize` under `SQLITE_DESERIALIZE_READONLY`. Backs a
+/// zero-copy [`turso_core::File`]: page reads slice directly into this
+/// buffer instead of copying the image into engine-owned storage first.
+///
+/// Safety contract mirrors upstream SQLite's: when `free_on_close` is unset,
+/// the caller retains ownership of `ptr` and must keep it valid for as long
+/// as the resulting connection is open.
+struct BorrowedImage {
+    ptr: *mut u8,
+    len: usize,
+    free_on_close: bool,
+}
+
+// Safety: `ptr` is only ever read (never mutated) via `as_slice`, and
+// `sqlite3_free` may be called from any thread.
+unsafe impl Send for BorrowedImage {}
+unsafe impl Sync for BorrowedImage {}
+
+impl BorrowedImage {
+    fn as_slice(&self) -> &[u8] {
+        if self.ptr.is_null() || self.len == 0 {
+            &[]
+        } else {
+            // Safety: `ptr..ptr+len` is the caller-supplied image, valid per
+            // the struct's safety contract for the lifetime of this borrow.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+}
+
+impl Drop for BorrowedImage {
+    fn drop(&mut self) {
+        if self.free_on_close && !self.ptr.is_null() {
+            unsafe { sqlite3_free(self.ptr as *mut ffi::c_void) };
+        }
+    }
+}
+
+/// Read-only [`turso_core::File`] over a [`BorrowedImage`]. Reads copy
+/// directly out of the caller-supplied image (no ingestion copy of the whole
+/// buffer); writes and truncation are rejected since the image is read-only
+/// by construction. Wrapped in `DatabaseFile` so it participates in the
+/// pager exactly like an on-disk file.
+struct BorrowedImageFile {
+    image: Arc<BorrowedImage>,
+}
+
+impl turso_core::File for BorrowedImageFile {
+    fn lock_file(&self, _exclusive: bool) -> turso_core::Result<()> {
+        Ok(())
+    }
+
+    fn unlock_file(&self) -> turso_core::Result<()> {
+        Ok(())
+    }
+
+    fn pread(
+        &self,
+        pos: u64,
+        c: turso_core::Completion,
+    ) -> turso_core::Result<turso_core::Completion> {
+        let dst = c.as_read().buf().as_mut_slice();
+        let data = self.image.as_slice();
+        let pos = pos as usize;
+        let n = if pos >= data.len() {
+            0
+        } else {
+            let n = dst.len().min(data.len() - pos);
+            dst[..n].copy_from_slice(&data[pos..pos + n]);
+            n
+        };
+        c.complete(n as i32);
+        Ok(c)
+    }
+
+    fn pwrite(
+        &self,
+        _pos: u64,
+        _buffer: Arc<turso_core::Buffer>,
+        c: turso_core::Completion,
+    ) -> turso_core::Result<turso_core::Completion> {
+        c.error(turso_core::CompletionError::IOError(
+            std::io::ErrorKind::PermissionDenied,
+            "write to a read-only deserialized image",
+        ));
+        Ok(c)
+    }
+
+    fn sync(
+        &self,
+        c: turso_core::Completion,
+        _sync_type: turso_core::io::FileSyncType,
+    ) -> turso_core::Result<turso_core::Completion> {
+        c.complete(0);
+        Ok(c)
+    }
+
+    fn truncate(
+        &self,
+        _len: u64,
+        c: turso_core::Completion,
+    ) -> turso_core::Result<turso_core::Completion> {
+        c.error(turso_core::CompletionError::IOError(
+            std::io::ErrorKind::PermissionDenied,
+            "truncate a read-only deserialized image",
+        ));
+        Ok(c)
+    }
+
+    fn size(&self) -> turso_core::Result<u64> {
+        Ok(self.image.len as u64)
+    }
+}
+
 /// Open the database `db` on the contents of the in-memory image `p_data`.
 ///
-/// Copy-based (not zero-copy): the first `sz_db` bytes are copied into a fresh
-/// in-memory IO backend, a database is opened over it (mirroring
-/// `sqlite3_open(":memory:")`), and the connection on `db` is swapped to it.
+/// Two paths, selected by `SQLITE_DESERIALIZE_READONLY`:
 ///
-/// Flags: `SQLITE_DESERIALIZE_FREEONCLOSE` is honored (the image is copied, so
-/// the caller's buffer is freed immediately via `sqlite3_free`, including on
-/// failure, per the SQLite contract). `SQLITE_DESERIALIZE_RESIZEABLE` and
-/// `SQLITE_DESERIALIZE_READONLY` are not yet supported and are rejected with
-/// `SQLITE_ERROR` rather than silently ignored. `sz_buf` (buffer capacity, only
-/// meaningful for RESIZEABLE) is unused. Only the `main` schema is supported.
+/// - **Zero-copy (READONLY set):** `p_data` is wrapped in a [`BorrowedImage`]
+///   and attached via a [`BorrowedImageFile`] through `OpenOptions::storage`.
+///   No copy of the image is made; page reads slice directly into the
+///   caller's buffer. `FREEONCLOSE` transfers ownership to the connection
+///   (freed via `sqlite3_free` when the last reference — i.e. the connection
+///   — drops); without it, the caller must keep `p_data` valid for as long as
+///   the connection is open, mirroring upstream SQLite's contract.
+/// - **Copy-based (READONLY unset):** the first `sz_db` bytes are copied into
+///   a fresh in-memory IO backend, mirroring `sqlite3_open(":memory:")`. The
+///   caller's buffer is freed immediately (if `FREEONCLOSE`) since we no
+///   longer need it. This path supports mutation; a zero-copy mutable path
+///   (fixed-capacity in place, or growable under `RESIZEABLE`) is a follow-up.
 ///
-/// A zero-copy variant would implement a borrowed-buffer `DatabaseStorage` via
-/// `OpenOptions::storage` instead of copying — tracked as a follow-up.
+/// `SQLITE_DESERIALIZE_RESIZEABLE` is not yet supported and is rejected with
+/// `SQLITE_ERROR` rather than silently ignored. `sz_buf` (buffer capacity,
+/// only meaningful for RESIZEABLE) is unused. Only the `main` schema is
+/// supported.
 #[no_mangle]
 pub unsafe extern "C" fn sqlite3_deserialize(
     db: *mut sqlite3,
@@ -1382,8 +1503,9 @@ pub unsafe extern "C" fn sqlite3_deserialize(
 ) -> ffi::c_int {
     trace!("sqlite3_deserialize");
     // Per the SQLite contract, FREEONCLOSE transfers buffer ownership to us and
-    // is honored even when deserialization fails. Since we copy, free eagerly.
+    // is honored even when deserialization fails.
     let free_on_close = flags & SQLITE_DESERIALIZE_FREEONCLOSE != 0;
+    let readonly = flags & SQLITE_DESERIALIZE_READONLY != 0;
     let maybe_free = |p: *mut ffi::c_uchar| {
         if free_on_close && !p.is_null() {
             unsafe { sqlite3_free(p as *mut ffi::c_void) };
@@ -1394,7 +1516,7 @@ pub unsafe extern "C" fn sqlite3_deserialize(
         return SQLITE_MISUSE;
     }
     // Reject flags we cannot honor rather than silently mis-serving the caller.
-    if flags & (SQLITE_DESERIALIZE_RESIZEABLE | SQLITE_DESERIALIZE_READONLY) != 0 {
+    if flags & SQLITE_DESERIALIZE_RESIZEABLE != 0 {
         maybe_free(p_data);
         return SQLITE_ERROR;
     }
@@ -1416,46 +1538,84 @@ pub unsafe extern "C" fn sqlite3_deserialize(
         maybe_free(p_data);
         return SQLITE_BUSY;
     }
-    // Copy the caller-provided image, then release the caller's buffer if owned.
-    let bytes = std::slice::from_raw_parts(p_data as *const u8, len).to_vec();
-    maybe_free(p_data);
-    // Fresh in-memory IO seeded with the image (MemoryIO caches files by path,
-    // so the seeded pages are visible to the subsequent Database open).
-    let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::MemoryIO::new());
-    let file = match io.open_file(":memory:", turso_core::OpenFlags::Create, false) {
-        Ok(f) => f,
-        Err(_) => return SQLITE_CANTOPEN,
-    };
-    let buf = Arc::new(turso_core::Buffer::new(bytes));
-    if file
-        .pwrite(0, buf, turso_core::Completion::new_write(|_| {}))
-        .is_err()
-    {
-        return SQLITE_IOERR;
-    }
-    match turso_core::Database::open_file_with_flags(
-        io.clone(),
-        ":memory:",
-        turso_core::OpenFlags::default(),
-        default_db_opts(),
-        None,
-        Arc::new(SqliteDialect),
-    ) {
-        Ok(new_db) => match new_db.connect() {
-            Ok(conn) => {
-                inner._io = io;
-                inner._db = new_db;
-                inner.conn = conn;
-                SQLITE_OK
-            }
+
+    if readonly {
+        // Zero-copy: wrap the caller's pointer directly. `maybe_free` is not
+        // called here — ownership (if FREEONCLOSE) transfers into
+        // `BorrowedImage::drop`, which runs when the connection (the last
+        // holder of the `Arc`) is dropped, not eagerly here.
+        let image = Arc::new(BorrowedImage {
+            ptr: p_data,
+            len,
+            free_on_close,
+        });
+        let file: Arc<dyn turso_core::File> = Arc::new(BorrowedImageFile { image });
+        let storage = Arc::new(turso_core::storage::database::DatabaseFile::new(file));
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::MemoryIO::new());
+        let options = turso_core::OpenOptions::new(Arc::new(SqliteDialect))
+            .storage(storage)
+            .flags(turso_core::OpenFlags::ReadOnly)
+            .db_opts(default_db_opts());
+        match turso_core::Database::open(io.clone(), ":memory:", options) {
+            Ok(new_db) => match new_db.connect() {
+                Ok(conn) => {
+                    inner._io = io;
+                    inner._db = new_db;
+                    inner.conn = conn;
+                    SQLITE_OK
+                }
+                Err(e) => {
+                    trace!("sqlite3_deserialize: connect failed: {e:?}");
+                    SQLITE_ERROR
+                }
+            },
             Err(e) => {
-                trace!("sqlite3_deserialize: connect failed: {e:?}");
-                SQLITE_ERROR
+                trace!("sqlite3_deserialize: open failed: {e:?}");
+                SQLITE_CANTOPEN
             }
-        },
-        Err(e) => {
-            trace!("sqlite3_deserialize: open failed: {e:?}");
-            SQLITE_CANTOPEN
+        }
+    } else {
+        // Copy the caller-provided image, then release the caller's buffer if owned.
+        let bytes = std::slice::from_raw_parts(p_data as *const u8, len).to_vec();
+        maybe_free(p_data);
+        // Fresh in-memory IO seeded with the image (MemoryIO caches files by path,
+        // so the seeded pages are visible to the subsequent Database open).
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::MemoryIO::new());
+        let file = match io.open_file(":memory:", turso_core::OpenFlags::Create, false) {
+            Ok(f) => f,
+            Err(_) => return SQLITE_CANTOPEN,
+        };
+        let buf = Arc::new(turso_core::Buffer::new(bytes));
+        if file
+            .pwrite(0, buf, turso_core::Completion::new_write(|_| {}))
+            .is_err()
+        {
+            return SQLITE_IOERR;
+        }
+        match turso_core::Database::open_file_with_flags(
+            io.clone(),
+            ":memory:",
+            turso_core::OpenFlags::default(),
+            default_db_opts(),
+            None,
+            Arc::new(SqliteDialect),
+        ) {
+            Ok(new_db) => match new_db.connect() {
+                Ok(conn) => {
+                    inner._io = io;
+                    inner._db = new_db;
+                    inner.conn = conn;
+                    SQLITE_OK
+                }
+                Err(e) => {
+                    trace!("sqlite3_deserialize: connect failed: {e:?}");
+                    SQLITE_ERROR
+                }
+            },
+            Err(e) => {
+                trace!("sqlite3_deserialize: open failed: {e:?}");
+                SQLITE_CANTOPEN
+            }
         }
     }
 }
@@ -3409,6 +3569,209 @@ mod tests {
             sqlite3_finalize(stmt);
             sqlite3_close(db);
             clean();
+        }
+    }
+
+    /// Build a populated on-disk database with `n_rows` rows via the C API,
+    /// checkpoint it, and return its raw on-disk bytes.
+    unsafe fn build_populated_db_bytes(n_rows: i64) -> Vec<u8> {
+        let tmp = std::env::temp_dir().join(format!(
+            "turso_deserialize_ro_test_{}_{}.db",
+            std::process::id(),
+            n_rows
+        ));
+        let wal = std::path::PathBuf::from(format!("{}-wal", tmp.display()));
+        let shm = std::path::PathBuf::from(format!("{}-shm", tmp.display()));
+        let clean = || {
+            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(&wal);
+            let _ = std::fs::remove_file(&shm);
+        };
+        clean();
+        let tmp_c = std::ffi::CString::new(tmp.to_str().unwrap()).unwrap();
+        let mut wdb = ptr::null_mut();
+        assert_eq!(sqlite3_open(tmp_c.as_ptr(), &mut wdb), SQLITE_OK);
+        assert_eq!(
+            sqlite3_exec(
+                wdb,
+                c"CREATE TABLE t(id INTEGER, name TEXT)".as_ptr(),
+                None,
+                ptr::null_mut(),
+                ptr::null_mut()
+            ),
+            SQLITE_OK
+        );
+        for i in 0..n_rows {
+            let sql =
+                std::ffi::CString::new(format!("INSERT INTO t VALUES ({i}, 'n{i}')")).unwrap();
+            assert_eq!(
+                sqlite3_exec(wdb, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut()),
+                SQLITE_OK
+            );
+        }
+        assert_eq!(sqlite3_wal_checkpoint(wdb, ptr::null()), SQLITE_OK);
+        sqlite3_close(wdb);
+        let bytes = std::fs::read(&tmp).unwrap();
+        clean();
+        assert!(!bytes.is_empty(), "on-disk image is empty");
+        bytes
+    }
+
+    // Zero-copy path: SQLITE_DESERIALIZE_READONLY attaches directly to the
+    // caller's buffer (BorrowedImageFile) instead of copying it into MemoryIO.
+    // Round-trip correctness must hold exactly like the copy-based path.
+    #[test]
+    fn sqlite3_deserialize_readonly_zero_copy_round_trips() {
+        unsafe {
+            let bytes = build_populated_db_bytes(100);
+
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let rc = sqlite3_deserialize(
+                db,
+                c"main".as_ptr(),
+                bytes.as_ptr() as *mut ffi::c_uchar,
+                bytes.len() as i64,
+                bytes.len() as i64,
+                SQLITE_DESERIALIZE_READONLY,
+            );
+            assert_eq!(rc, SQLITE_OK, "readonly deserialize rc={rc}");
+
+            let mut stmt = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"SELECT count(*) FROM t".as_ptr(),
+                    -1,
+                    &mut stmt,
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int64(stmt, 0), 100, "deserialized row count");
+            sqlite3_finalize(stmt);
+            sqlite3_close(db);
+        }
+    }
+
+    // A write attempt on a READONLY-deserialized connection must be rejected,
+    // not silently accepted (which would otherwise corrupt the caller's
+    // borrowed buffer in place, since reads/writes now share the same memory).
+    #[test]
+    fn sqlite3_deserialize_readonly_rejects_write() {
+        unsafe {
+            let bytes = build_populated_db_bytes(10);
+            let original = bytes.clone();
+
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let rc = sqlite3_deserialize(
+                db,
+                c"main".as_ptr(),
+                bytes.as_ptr() as *mut ffi::c_uchar,
+                bytes.len() as i64,
+                bytes.len() as i64,
+                SQLITE_DESERIALIZE_READONLY,
+            );
+            assert_eq!(rc, SQLITE_OK, "readonly deserialize rc={rc}");
+
+            let rc = sqlite3_exec(
+                db,
+                c"INSERT INTO t VALUES (999, 'intruder')".as_ptr(),
+                None,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            assert_ne!(
+                rc, SQLITE_OK,
+                "write on a readonly deserialized db must fail"
+            );
+
+            sqlite3_close(db);
+            // The borrowed buffer must be untouched by the rejected write.
+            assert_eq!(
+                bytes, original,
+                "rejected write must not mutate the borrowed image"
+            );
+        }
+    }
+
+    // Falsifies "is this actually zero-copy": mutates the caller's original
+    // buffer, on a page not yet touched by open/connect, *after* a
+    // successful READONLY deserialize but *before* any query runs. A
+    // copy-based implementation would be unaffected (the image was already
+    // copied elsewhere); a true zero-copy implementation reads through the
+    // same memory, so the corruption must become observable on the very
+    // first read of that page.
+    #[test]
+    fn sqlite3_deserialize_readonly_reads_are_live_over_the_source_buffer() {
+        unsafe {
+            let mut bytes = build_populated_db_bytes(2000);
+            let last_id = 1999i64;
+
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let rc = sqlite3_deserialize(
+                db,
+                c"main".as_ptr(),
+                bytes.as_mut_ptr() as *mut ffi::c_uchar,
+                bytes.len() as i64,
+                bytes.len() as i64,
+                SQLITE_DESERIALIZE_READONLY,
+            );
+            assert_eq!(rc, SQLITE_OK, "readonly deserialize rc={rc}");
+
+            // Sanity: read the expected clean value once via a *different*,
+            // untouched copy of the same bytes, so we know what "correct"
+            // looks like without polluting `db`'s page cache for the target row.
+            let expected = format!("n{last_id}");
+
+            // Corrupt the tail of the buffer in place — for a freshly
+            // checkpointed sequential-insert image this lands in the last
+            // B-tree leaf page, holding the highest-id rows, which nothing
+            // has read yet (open/connect only touch the header/schema pages).
+            let tail_len = 256.min(bytes.len());
+            let tail_start = bytes.len() - tail_len;
+            for b in &mut bytes[tail_start..] {
+                *b ^= 0xFF;
+            }
+
+            // First-ever read of the corrupted page happens right here.
+            let mut stmt = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"SELECT name FROM t WHERE id = 1999".as_ptr(),
+                    -1,
+                    &mut stmt,
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            let step_rc = sqlite3_step(stmt);
+            let observed_clean_value = if step_rc == SQLITE_ROW {
+                let ptr = sqlite3_column_text(stmt, 0);
+                if ptr.is_null() {
+                    None
+                } else {
+                    Some(
+                        CStr::from_ptr(ptr as *const ffi::c_char)
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+                }
+            } else {
+                None
+            };
+            sqlite3_finalize(stmt);
+            sqlite3_close(db);
+
+            assert!(
+                step_rc != SQLITE_ROW || observed_clean_value.as_deref() != Some(expected.as_str()),
+                "query returned the pre-corruption value ({observed_clean_value:?}); \
+                 reads did not observe the source-buffer mutation, so this is not zero-copy"
+            );
         }
     }
 
