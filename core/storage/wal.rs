@@ -4848,14 +4848,17 @@ impl WalFile {
                     let mut group = CompletionGroup::new(|_| {});
                     let mut ongoing_chkpt = self.ongoing_checkpoint.write();
 
-                    // Check and clean any completed writes from pending flush
-                    if ongoing_chkpt.process_inflight_writes() {
-                        tracing::trace!("Completed a write batch");
-                    }
-                    // Process completed reads into current batch
-                    if ongoing_chkpt.process_pending_reads()? {
-                        tracing::trace!("Drained reads into batch");
-                    }
+                    // Check for a write failure BEFORE discarding completed
+                    // batches: process_inflight_writes() below removes a
+                    // batch from `inflight_writes` as soon as it's done,
+                    // regardless of whether it errored, so checking after
+                    // that call can silently miss an error that arrived on
+                    // this same tick (the batch is done+errored, but the
+                    // error is discarded along with the batch before ever
+                    // being observed here). Missing it here means this
+                    // checkpoint attempt proceeds to DetermineResult and
+                    // publishes backfill progress for frames that were never
+                    // actually written to the main file.
                     if let Some(e) = ongoing_chkpt.first_write_error() {
                         mark_unlikely();
                         // cancel everything still in-flight to avoid leaks
@@ -4867,6 +4870,14 @@ impl WalFile {
                         pager.io.cancel(&to_cancel)?;
                         pager.io.drain_completions(&to_cancel)?;
                         return Err(LimboError::CompletionError(e));
+                    }
+                    // Check and clean any completed writes from pending flush
+                    if ongoing_chkpt.process_inflight_writes() {
+                        tracing::trace!("Completed a write batch");
+                    }
+                    // Process completed reads into current batch
+                    if ongoing_chkpt.process_pending_reads()? {
+                        tracing::trace!("Drained reads into batch");
                     }
                     let epoch = self.coordination.checkpoint_epoch();
                     // Issue reads until we hit limits

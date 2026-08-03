@@ -3,6 +3,7 @@ mod abandoned_statement_pager;
 mod assert_details;
 mod attach;
 mod checkpoint_crash_atomicity;
+mod checkpoint_torn_batch_backfill;
 mod common;
 mod conflict_resolution;
 mod custom_types;
