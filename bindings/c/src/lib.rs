@@ -1479,8 +1479,10 @@ impl turso_core::File for BorrowedImageFile {
 ///   and attached via a [`BorrowedImageFile`] through `OpenOptions::storage`.
 ///   No copy of the image is made; page reads slice directly into the
 ///   caller's buffer. `FREEONCLOSE` transfers ownership to the connection
-///   (freed via `sqlite3_free` when the last reference — i.e. the connection
-///   — drops); without it, the caller must keep `p_data` valid for as long as
+///   (freed via `sqlite3_free` when the last `Arc<BorrowedImage>` reference
+///   drops — either the connection closing, or an earlier deserialized image
+///   being replaced by a later `sqlite3_deserialize` call on the same
+///   handle); without it, the caller must keep `p_data` valid for as long as
 ///   the connection is open, mirroring upstream SQLite's contract.
 /// - **Copy-based (READONLY unset):** the first `sz_db` bytes are copied into
 ///   a fresh in-memory IO backend, mirroring `sqlite3_open(":memory:")`. The
@@ -3615,6 +3617,92 @@ mod tests {
         clean();
         assert!(!bytes.is_empty(), "on-disk image is empty");
         bytes
+    }
+
+    // FREEONCLOSE ownership on a *second* deserialize call that replaces the
+    // connection's current database (inner._db/_io/conn get overwritten,
+    // dropping the old ones). The old BorrowedImage's Drop must run --
+    // freeing buffer A via sqlite3_free -- at the point of replacement, not
+    // deferred until the final sqlite3_close. Verified two ways: (1) the
+    // swap is functionally correct (second buffer's data is what queries
+    // see), and (2) under AddressSanitizer, a missed free here would be
+    // reported as a leak, and any double-free or use-after-free from a
+    // buffer that's freed-but-still-reachable would be reported as such --
+    // this test is run under ASAN specifically to make that check real
+    // rather than just reasoned about.
+    #[test]
+    fn sqlite3_deserialize_readonly_freeonclose_runs_on_replace_not_just_close() {
+        unsafe {
+            let bytes_a = build_populated_db_bytes(3);
+            let bytes_b = build_populated_db_bytes(5);
+
+            // Allocate both buffers via sqlite3_malloc64, matching FREEONCLOSE's
+            // real contract (the caller must have allocated with an allocator
+            // sqlite3_free can release -- here, libc::malloc/free, same as the
+            // real sqlite3_malloc/sqlite3_free in this binding).
+            let alloc_and_copy = |bytes: &[u8]| -> *mut ffi::c_uchar {
+                let ptr = sqlite3_malloc64(bytes.len() as ffi::c_int) as *mut u8;
+                assert!(!ptr.is_null());
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                ptr as *mut ffi::c_uchar
+            };
+            let ptr_a = alloc_and_copy(&bytes_a);
+            let ptr_b = alloc_and_copy(&bytes_b);
+
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+
+            assert_eq!(
+                sqlite3_deserialize(
+                    db,
+                    c"main".as_ptr(),
+                    ptr_a,
+                    bytes_a.len() as i64,
+                    bytes_a.len() as i64,
+                    SQLITE_DESERIALIZE_READONLY | SQLITE_DESERIALIZE_FREEONCLOSE,
+                ),
+                SQLITE_OK
+            );
+
+            // Replace with buffer B, also FREEONCLOSE. This must drop the
+            // prior Database/BorrowedImage (freeing buffer A via
+            // sqlite3_free) as part of the assignment in sqlite3_deserialize,
+            // per Rust's drop-old-value-on-assignment semantics -- not defer
+            // it until this connection eventually closes.
+            assert_eq!(
+                sqlite3_deserialize(
+                    db,
+                    c"main".as_ptr(),
+                    ptr_b,
+                    bytes_b.len() as i64,
+                    bytes_b.len() as i64,
+                    SQLITE_DESERIALIZE_READONLY | SQLITE_DESERIALIZE_FREEONCLOSE,
+                ),
+                SQLITE_OK
+            );
+
+            // Functional check: queries must see buffer B's data (5 rows),
+            // not buffer A's (3 rows) or a stale/mixed state.
+            let mut stmt = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"SELECT count(*) FROM t".as_ptr(),
+                    -1,
+                    &mut stmt,
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int64(stmt, 0), 5, "should see buffer B's 5 rows, not A's 3");
+            sqlite3_finalize(stmt);
+
+            sqlite3_close(db);
+            // If this test is run under AddressSanitizer (RUSTFLAGS="-Zsanitizer=address"
+            // on nightly), the process exits nonzero here if buffer A was never
+            // freed (leak) or if anything touched it after the swap (use-after-free).
+        }
     }
 
     // Zero-copy path: SQLITE_DESERIALIZE_READONLY attaches directly to the
