@@ -178,12 +178,23 @@ pub trait File: Send + Sync {
                 let outstanding = outstanding.clone();
                 let total_written = total_written.clone();
                 Completion::new_write(move |n| {
-                    if let Ok(n) = n {
-                        // accumulate bytes actually reported by the backend
-                        total_written.fetch_add(n as usize, Ordering::SeqCst);
-                        if outstanding.fetch_sub(1, Ordering::AcqRel) == 1 {
-                            // last one finished
-                            c_main.complete(total_written.load(Ordering::Acquire) as i32);
+                    match n {
+                        Ok(n) => {
+                            // accumulate bytes actually reported by the backend
+                            total_written.fetch_add(n as usize, Ordering::SeqCst);
+                            if outstanding.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                // last one finished
+                                c_main.complete(total_written.load(Ordering::Acquire) as i32);
+                            }
+                        }
+                        Err(e) => {
+                            // A child write failing must still resolve `c_main` — otherwise
+                            // callers driving IO to completion (e.g. checkpoint) spin forever
+                            // waiting on a completion that can never finish. `Completion::error`
+                            // is idempotent (first result wins), so this is safe even if other
+                            // children later complete or also error.
+                            outstanding.fetch_sub(1, Ordering::AcqRel);
+                            c_main.error(e);
                         }
                     }
                 })

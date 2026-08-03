@@ -15,6 +15,7 @@ mod index_method;
 mod integrity_check;
 mod mvcc;
 mod pragma;
+mod pwritev_default_error_propagation;
 mod query_processing;
 mod query_timeout;
 mod queued_io;

@@ -2725,6 +2725,27 @@ impl Program {
                 // Schema updated errors do not cause a rollback; the statement will be reprepared and retried,
                 // and the caller is expected to handle transaction cleanup explicitly if needed.
                 Some(LimboError::SchemaUpdated) => {}
+                // Checkpoint failures do not cause a rollback: by the time auto-checkpoint
+                // runs, the transaction's frames are already durably committed to the WAL
+                // (commit_tx released the write lock before attempting the checkpoint), so
+                // the checkpoint failure only means the backfill-to-main-file step didn't
+                // complete — not that the transaction is invalid. Rolling back here would
+                // double-release the write lock (already released by commit_tx) and would
+                // incorrectly discard a transaction that is, in fact, committed.
+                //
+                // The error surfaces here (rather than from commit_tx's own AutoCheckpoint
+                // error arm, which does clear tx_state) because a checkpoint that doesn't
+                // finish synchronously yields IO back to the caller; commit_tx returns
+                // `Ok(IOResult::IO(..))` before the checkpoint resolves, so its own
+                // `Err(err) => complete_commit()` branch never runs for this failure — it's
+                // this generic completion check (in normal_step) that first observes it.
+                // Clear tx_state here for the same reason complete_commit() would have:
+                // leaving it as `Write` makes a later cleanup pass (e.g. Drop-triggered
+                // best-effort reset) believe a rollback is still owed, which would attempt
+                // the same double release this arm exists to avoid.
+                Some(LimboError::CheckpointFailed(_)) => {
+                    self.connection.set_tx_state(TransactionState::None);
+                }
                 Some(LimboError::WriteWriteConflict | LimboError::SchemaConflict) => {
                     // These MVCC errors mean the current transaction cannot
                     // commit. Roll it back even if this statement opened a
