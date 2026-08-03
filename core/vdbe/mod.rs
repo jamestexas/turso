@@ -2730,20 +2730,24 @@ impl Program {
                 // (commit_tx released the write lock before attempting the checkpoint), so
                 // the checkpoint failure only means the backfill-to-main-file step didn't
                 // complete — not that the transaction is invalid. Rolling back here would
-                // double-release the write lock (already released by commit_tx) and would
-                // incorrectly discard a transaction that is, in fact, committed.
+                // double-release the write lock (already released by commit_tx).
                 //
-                // The error surfaces here (rather than from commit_tx's own AutoCheckpoint
-                // error arm, which does clear tx_state) because a checkpoint that doesn't
-                // finish synchronously yields IO back to the caller; commit_tx returns
-                // `Ok(IOResult::IO(..))` before the checkpoint resolves, so its own
-                // `Err(err) => complete_commit()` branch never runs for this failure — it's
-                // this generic completion check (in normal_step) that first observes it.
-                // Clear tx_state here for the same reason complete_commit() would have:
-                // leaving it as `Write` makes a later cleanup pass (e.g. Drop-triggered
-                // best-effort reset) believe a rollback is still owed, which would attempt
-                // the same double release this arm exists to avoid.
+                // The error surfaces here rather than from commit_tx's own AutoCheckpoint
+                // error arm (which does this same cleanup) because a checkpoint that
+                // doesn't finish synchronously yields IO back to the caller: commit_tx
+                // returns `Ok(IOResult::IO(..))` before the checkpoint resolves, so its
+                // `Err(err) => { complete_commit(); cleanup_after_checkpoint_failure(); }`
+                // branch never runs for this failure — this generic completion check (in
+                // normal_step) is what first observes it, so it must do that same cleanup:
+                // clear tx_state (else a later cleanup pass, e.g. Drop-triggered
+                // best-effort reset, believes a rollback is still owed and repeats the
+                // double release this arm exists to avoid), and reset the pager's
+                // checkpoint/commit state (else `is_checkpointing()` stays true forever,
+                // silently suppressing statement rollback on every later error on this
+                // connection, and the next commit_tx dispatches straight back into
+                // CommitState::AutoCheckpoint instead of running commit_wal).
                 Some(LimboError::CheckpointFailed(_)) => {
+                    pager.cleanup_after_checkpoint_failure();
                     self.connection.set_tx_state(TransactionState::None);
                 }
                 Some(LimboError::WriteWriteConflict | LimboError::SchemaConflict) => {
